@@ -112,6 +112,13 @@ def decode_cstring(b: bytes) -> Tuple[str, bytes]:
         return "", b
     return b[:i].decode('ascii', errors='replace'), b[i+1:]
 
+def decode_cstring_strict(b: bytes, field: str) -> Tuple[str, bytes]:
+    """Like decode_cstring, but rejects a mandatory field without a null terminator."""
+    i = b.find(b'\x00')
+    if i == -1:
+        raise ValueError(f"malformed deliver_sm: unterminated {field}")
+    return b[:i].decode('ascii', errors='replace'), b[i+1:]
+
 # --------- TLV pack helper ---------
 def _pack_tlv(tag: int, value: bytes) -> bytes:
     """Pack a TLV (Tag-Length-Value) as per SMPP: tag(2) length(2) value(N)."""
@@ -414,24 +421,24 @@ class SMPPClient:
         header = pdu[:16]
         body = pdu[16:]
         command_length, command_id, command_status, sequence_number = struct.unpack('>IIII', header)
-        service_type, body = decode_cstring(body)
+        service_type, body = decode_cstring_strict(body, "service_type")
         if len(body) < 2:
             raise ValueError("malformed deliver_sm: truncated before source addr TON/NPI")
         source_addr_ton = body[0]
         source_addr_npi = body[1]
-        source_addr, body = decode_cstring(body[2:])
+        source_addr, body = decode_cstring_strict(body[2:], "source_addr")
         if len(body) < 2:
             raise ValueError("malformed deliver_sm: truncated before dest addr TON/NPI")
         dest_addr_ton = body[0]
         dest_addr_npi = body[1]
-        dest_addr, body = decode_cstring(body[2:])
+        dest_addr, body = decode_cstring_strict(body[2:], "dest_addr")
         if len(body) < 3:
             raise ValueError("malformed deliver_sm: truncated before esm_class/protocol_id/priority_flag")
         esm_class = body[0]
         protocol_id = body[1]
         priority_flag = body[2]
-        schedule_delivery_time, body = decode_cstring(body[3:])
-        validity_period, body = decode_cstring(body)
+        schedule_delivery_time, body = decode_cstring_strict(body[3:], "schedule_delivery_time")
+        validity_period, body = decode_cstring_strict(body, "validity_period")
         if len(body) < 5:
             raise ValueError("malformed deliver_sm: truncated before sm_length field")
         registered_delivery = body[0]
@@ -456,11 +463,17 @@ class SMPPClient:
 
         # TLVs
         tlvs = {}
-        while len(rest) >= 4:
+        while rest:
+            if len(rest) < 4:
+                raise ValueError(f"malformed deliver_sm: truncated TLV header ({len(rest)} trailing bytes)")
             tag, length = struct.unpack('>HH', rest[:4])
-            value = rest[4:4+length]
+            if len(rest) < 4 + length:
+                raise ValueError(
+                    f"malformed deliver_sm: TLV {tag:#06x} declares {length} bytes, "
+                    f"only {len(rest) - 4} available"
+                )
+            tlvs[tag] = rest[4:4+length]
             rest = rest[4+length:]
-            tlvs[tag] = value
 
         rcvd_msg_id = tlvs.get(TLV_RECEIPTED_MESSAGE_ID, b'').decode('ascii', errors='replace') if TLV_RECEIPTED_MESSAGE_ID in tlvs else ""
         msg_state = tlvs.get(TLV_MESSAGE_STATE)
