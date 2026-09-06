@@ -37,6 +37,7 @@ GENERIC_NACK = 0x80000000
 
 # Command status
 ESME_ROK = 0x00000000
+ESME_RINVMSGLEN = 0x00000001
 
 # Useful TLV tags
 TLV_RECEIPTED_MESSAGE_ID = 0x001E
@@ -111,6 +112,13 @@ def decode_cstring(b: bytes) -> Tuple[str, bytes]:
         return "", b
     return b[:i].decode('ascii', errors='replace'), b[i+1:]
 
+def decode_cstring_strict(b: bytes, field: str) -> Tuple[str, bytes]:
+    """Like decode_cstring, but rejects a mandatory field without a null terminator."""
+    i = b.find(b'\x00')
+    if i == -1:
+        raise ValueError(f"malformed deliver_sm: unterminated {field}")
+    return b[:i].decode('ascii', errors='replace'), b[i+1:]
+
 # --------- TLV pack helper ---------
 def _pack_tlv(tag: int, value: bytes) -> bytes:
     """Pack a TLV (Tag-Length-Value) as per SMPP: tag(2) length(2) value(N)."""
@@ -130,6 +138,8 @@ class SMPPClient:
         self.seq = SeqGen()
         self.keepalive_stop = threading.Event()
         self.keepalive_thr: threading.Thread = None
+        self.send_lock = threading.Lock()
+        self.serving = threading.Event()
 
     # ---- connection ----
     def connect(self, timeout=30):
@@ -149,7 +159,8 @@ class SMPPClient:
     # ---- PDUs ----
     def send_pdu(self, cmd_id: int, cmd_status: int, seq: int, body: bytes = b''):
         header = struct.pack('>IIII', 16 + len(body), cmd_id, cmd_status, seq)
-        self.sock.sendall(header + body)
+        with self.send_lock:
+            self.sock.sendall(header + body)
 
     # ---- bind ----
     def bind_transceiver(self) -> int:
@@ -180,6 +191,12 @@ class SMPPClient:
             sm_content = short_message.encode('latin-1', errors='replace')
         else:  # 0 = GSM 03.38 (approximate with ASCII fallback here)
             sm_content = short_message.encode('ascii', errors='replace')
+
+        if len(sm_content) > 254:
+            raise ValueError(
+                f"encoded message segment is {len(sm_content)} bytes, too long for the "
+                "single-byte sm_length field (max 254); the message must be segmented"
+            )
 
         sm_length = struct.pack('B', len(sm_content))
         service_type = b'\x00'
@@ -229,6 +246,8 @@ class SMPPClient:
 
         - For DCS=8 (UCS-2): 70 chars single-part, 67 per segment when concatenated.
         - For others (e.g. GSM7-ish/Latin-1): 160 chars single-part, 153 per concatenated segment.
+        Segment sizes leave room for the 6-byte UDH the SMSC adds, so each part maps
+        1:1 to an on-air SMS.
         See: NowSMS long-SMS guide, Vonage concatenation article, SMPP 3.4 spec.
         """
         # Determine character budgets per DCS
@@ -303,6 +322,9 @@ class SMPPClient:
         seq = self.seq.next()
         self.send_pdu(UNBIND, 0, seq, b'')
         log_line("unbind_tx", seq=seq)
+        if self.serving.is_set():
+            # the receive loop owns the socket; it will log the unbind_resp
+            return
         # Best-effort read of UNBIND_RESP
         try:
             pdu = read_one_pdu(self.sock)
@@ -335,9 +357,13 @@ class SMPPClient:
 
     def serve_forever(self):
         """Main receive loop after successful bind."""
-        while True:
-            pdu = read_one_pdu(self.sock)
-            self._handle_pdu(pdu)
+        self.serving.set()
+        try:
+            while True:
+                pdu = read_one_pdu(self.sock)
+                self._handle_pdu(pdu)
+        finally:
+            self.serving.clear()
 
     def _handle_pdu(self, pdu: bytes):
         cmd_len, cmd_id, cmd_status, seq = struct.unpack('>IIII', pdu[:16])
@@ -353,7 +379,12 @@ class SMPPClient:
             msg_id = body.split(b'\x00', 1)[0].decode('ascii', errors='replace') if body else ""
             log_line("submit_sm_resp", status=decode_status_code(cmd_status), seq=seq, msg_id=msg_id)
         elif cmd_id == DELIVER_SM:
-            info = self._decode_deliver_sm(pdu)
+            try:
+                info = self._decode_deliver_sm(pdu)
+            except ValueError as e:
+                log_line("deliver_sm_decode_error", err=e)
+                self.send_pdu(GENERIC_NACK, ESME_RINVMSGLEN, seq, b'')
+                return
             is_dlr = bool(info['esm_class'] & 0x04)
             # Prefer TLVs when present, else log short_message
             fields = {
@@ -380,6 +411,8 @@ class SMPPClient:
             resp_body = b'\x00'  # empty message_id
             self.send_pdu(DELIVER_SM_RESP, ESME_ROK, info['sequence_number'], resp_body)
             # log_line("deliver_sm_resp", seq=info['sequence_number'], status="OK")
+        elif cmd_id == UNBIND_RESP:
+            log_line("unbind_resp", status=decode_status_code(cmd_status), seq=seq)
         elif cmd_id == UNBIND:
             # peer requests unbind; acknowledge and close
             self.send_pdu(UNBIND_RESP, ESME_ROK, seq, b'')
@@ -398,23 +431,35 @@ class SMPPClient:
         header = pdu[:16]
         body = pdu[16:]
         command_length, command_id, command_status, sequence_number = struct.unpack('>IIII', header)
-        service_type, body = decode_cstring(body)
+        service_type, body = decode_cstring_strict(body, "service_type")
+        if len(body) < 2:
+            raise ValueError("malformed deliver_sm: truncated before source addr TON/NPI")
         source_addr_ton = body[0]
         source_addr_npi = body[1]
-        source_addr, body = decode_cstring(body[2:])
+        source_addr, body = decode_cstring_strict(body[2:], "source_addr")
+        if len(body) < 2:
+            raise ValueError("malformed deliver_sm: truncated before dest addr TON/NPI")
         dest_addr_ton = body[0]
         dest_addr_npi = body[1]
-        dest_addr, body = decode_cstring(body[2:])
+        dest_addr, body = decode_cstring_strict(body[2:], "dest_addr")
+        if len(body) < 3:
+            raise ValueError("malformed deliver_sm: truncated before esm_class/protocol_id/priority_flag")
         esm_class = body[0]
         protocol_id = body[1]
         priority_flag = body[2]
-        schedule_delivery_time, body = decode_cstring(body[3:])
-        validity_period, body = decode_cstring(body)
+        schedule_delivery_time, body = decode_cstring_strict(body[3:], "schedule_delivery_time")
+        validity_period, body = decode_cstring_strict(body, "validity_period")
+        if len(body) < 5:
+            raise ValueError("malformed deliver_sm: truncated before sm_length field")
         registered_delivery = body[0]
         replace_if_present_flag = body[1]
         data_coding = body[2]
         sm_default_msg_id = body[3]
         sm_length = body[4]
+        if len(body) < 5 + sm_length:
+            raise ValueError(
+                f"malformed deliver_sm: sm_length={sm_length} exceeds remaining body ({len(body) - 5} bytes)"
+            )
         sm_bytes = body[5:5+sm_length]
         rest = body[5+sm_length:]  # TLVs
 
@@ -428,11 +473,17 @@ class SMPPClient:
 
         # TLVs
         tlvs = {}
-        while len(rest) >= 4:
+        while rest:
+            if len(rest) < 4:
+                raise ValueError(f"malformed deliver_sm: truncated TLV header ({len(rest)} trailing bytes)")
             tag, length = struct.unpack('>HH', rest[:4])
-            value = rest[4:4+length]
+            if len(rest) < 4 + length:
+                raise ValueError(
+                    f"malformed deliver_sm: TLV {tag:#06x} declares {length} bytes, "
+                    f"only {len(rest) - 4} available"
+                )
+            tlvs[tag] = rest[4:4+length]
             rest = rest[4+length:]
-            tlvs[tag] = value
 
         rcvd_msg_id = tlvs.get(TLV_RECEIPTED_MESSAGE_ID, b'').decode('ascii', errors='replace') if TLV_RECEIPTED_MESSAGE_ID in tlvs else ""
         msg_state = tlvs.get(TLV_MESSAGE_STATE)
