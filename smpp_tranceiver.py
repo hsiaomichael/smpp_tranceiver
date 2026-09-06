@@ -243,19 +243,19 @@ class SMPPClient:
         Enforce per-DCS character limits and, when necessary, split text and send
         multiple submit_sm PDUs using SAR TLVs. Returns list of sequence numbers.
 
-        - For DCS=8 (UCS-2): 70 chars per part.
-        - For others (e.g. GSM7-ish/Latin-1): 160 chars per part.
-        Segments carry SAR TLVs rather than a 6-byte UDH, so the full single-message
-        limits apply to each part.
+        - For DCS=8 (UCS-2): 70 chars single-part, 67 per segment when concatenated.
+        - For others (e.g. GSM7-ish/Latin-1): 160 chars single-part, 153 per concatenated segment.
+        Segment sizes leave room for the 6-byte UDH the SMSC adds, so each part maps
+        1:1 to an on-air SMS.
         See: NowSMS long-SMS guide, Vonage concatenation article, SMPP 3.4 spec.
         """
         # Determine character budgets per DCS
         if data_coding_val == 8:
             single_limit = 70
-            per_part = 70
+            per_part = 67
         else:
             single_limit = 160
-            per_part = 160
+            per_part = 153
 
         # If fits in one part, just send it
         if len(text) <= single_limit:
