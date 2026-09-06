@@ -37,6 +37,7 @@ GENERIC_NACK = 0x80000000
 
 # Command status
 ESME_ROK = 0x00000000
+ESME_RINVMSGLEN = 0x00000001
 
 # Useful TLV tags
 TLV_RECEIPTED_MESSAGE_ID = 0x001E
@@ -130,6 +131,7 @@ class SMPPClient:
         self.seq = SeqGen()
         self.keepalive_stop = threading.Event()
         self.keepalive_thr: threading.Thread = None
+        self.send_lock = threading.Lock()
 
     # ---- connection ----
     def connect(self, timeout=30):
@@ -149,7 +151,8 @@ class SMPPClient:
     # ---- PDUs ----
     def send_pdu(self, cmd_id: int, cmd_status: int, seq: int, body: bytes = b''):
         header = struct.pack('>IIII', 16 + len(body), cmd_id, cmd_status, seq)
-        self.sock.sendall(header + body)
+        with self.send_lock:
+            self.sock.sendall(header + body)
 
     # ---- bind ----
     def bind_transceiver(self) -> int:
@@ -180,6 +183,12 @@ class SMPPClient:
             sm_content = short_message.encode('latin-1', errors='replace')
         else:  # 0 = GSM 03.38 (approximate with ASCII fallback here)
             sm_content = short_message.encode('ascii', errors='replace')
+
+        if len(sm_content) > 254:
+            raise ValueError(
+                f"encoded message segment is {len(sm_content)} bytes, too long for the "
+                "single-byte sm_length field (max 254); the message must be segmented"
+            )
 
         sm_length = struct.pack('B', len(sm_content))
         service_type = b'\x00'
@@ -227,17 +236,19 @@ class SMPPClient:
         Enforce per-DCS character limits and, when necessary, split text and send
         multiple submit_sm PDUs using SAR TLVs. Returns list of sequence numbers.
 
-        - For DCS=8 (UCS-2): 70 chars single-part, 67 per segment when concatenated.
-        - For others (e.g. GSM7-ish/Latin-1): 160 chars single-part, 153 per concatenated segment.
+        - For DCS=8 (UCS-2): 70 chars per part.
+        - For others (e.g. GSM7-ish/Latin-1): 160 chars per part.
+        Segments carry SAR TLVs rather than a 6-byte UDH, so the full single-message
+        limits apply to each part.
         See: NowSMS long-SMS guide, Vonage concatenation article, SMPP 3.4 spec.
         """
         # Determine character budgets per DCS
         if data_coding_val == 8:
             single_limit = 70
-            per_part = 67
+            per_part = 70
         else:
             single_limit = 160
-            per_part = 153
+            per_part = 160
 
         # If fits in one part, just send it
         if len(text) <= single_limit:
@@ -353,7 +364,12 @@ class SMPPClient:
             msg_id = body.split(b'\x00', 1)[0].decode('ascii', errors='replace') if body else ""
             log_line("submit_sm_resp", status=decode_status_code(cmd_status), seq=seq, msg_id=msg_id)
         elif cmd_id == DELIVER_SM:
-            info = self._decode_deliver_sm(pdu)
+            try:
+                info = self._decode_deliver_sm(pdu)
+            except ValueError as e:
+                log_line("deliver_sm_decode_error", err=e)
+                self.send_pdu(GENERIC_NACK, ESME_RINVMSGLEN, seq, b'')
+                return
             is_dlr = bool(info['esm_class'] & 0x04)
             # Prefer TLVs when present, else log short_message
             fields = {
@@ -399,22 +415,34 @@ class SMPPClient:
         body = pdu[16:]
         command_length, command_id, command_status, sequence_number = struct.unpack('>IIII', header)
         service_type, body = decode_cstring(body)
+        if len(body) < 2:
+            raise ValueError("malformed deliver_sm: truncated before source addr TON/NPI")
         source_addr_ton = body[0]
         source_addr_npi = body[1]
         source_addr, body = decode_cstring(body[2:])
+        if len(body) < 2:
+            raise ValueError("malformed deliver_sm: truncated before dest addr TON/NPI")
         dest_addr_ton = body[0]
         dest_addr_npi = body[1]
         dest_addr, body = decode_cstring(body[2:])
+        if len(body) < 3:
+            raise ValueError("malformed deliver_sm: truncated before esm_class/protocol_id/priority_flag")
         esm_class = body[0]
         protocol_id = body[1]
         priority_flag = body[2]
         schedule_delivery_time, body = decode_cstring(body[3:])
         validity_period, body = decode_cstring(body)
+        if len(body) < 5:
+            raise ValueError("malformed deliver_sm: truncated before sm_length field")
         registered_delivery = body[0]
         replace_if_present_flag = body[1]
         data_coding = body[2]
         sm_default_msg_id = body[3]
         sm_length = body[4]
+        if len(body) < 5 + sm_length:
+            raise ValueError(
+                f"malformed deliver_sm: sm_length={sm_length} exceeds remaining body ({len(body) - 5} bytes)"
+            )
         sm_bytes = body[5:5+sm_length]
         rest = body[5+sm_length:]  # TLVs
 
