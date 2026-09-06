@@ -139,6 +139,7 @@ class SMPPClient:
         self.keepalive_stop = threading.Event()
         self.keepalive_thr: threading.Thread = None
         self.send_lock = threading.Lock()
+        self.serving = threading.Event()
 
     # ---- connection ----
     def connect(self, timeout=30):
@@ -321,6 +322,9 @@ class SMPPClient:
         seq = self.seq.next()
         self.send_pdu(UNBIND, 0, seq, b'')
         log_line("unbind_tx", seq=seq)
+        if self.serving.is_set():
+            # the receive loop owns the socket; it will log the unbind_resp
+            return
         # Best-effort read of UNBIND_RESP
         try:
             pdu = read_one_pdu(self.sock)
@@ -353,9 +357,13 @@ class SMPPClient:
 
     def serve_forever(self):
         """Main receive loop after successful bind."""
-        while True:
-            pdu = read_one_pdu(self.sock)
-            self._handle_pdu(pdu)
+        self.serving.set()
+        try:
+            while True:
+                pdu = read_one_pdu(self.sock)
+                self._handle_pdu(pdu)
+        finally:
+            self.serving.clear()
 
     def _handle_pdu(self, pdu: bytes):
         cmd_len, cmd_id, cmd_status, seq = struct.unpack('>IIII', pdu[:16])
@@ -403,6 +411,8 @@ class SMPPClient:
             resp_body = b'\x00'  # empty message_id
             self.send_pdu(DELIVER_SM_RESP, ESME_ROK, info['sequence_number'], resp_body)
             # log_line("deliver_sm_resp", seq=info['sequence_number'], status="OK")
+        elif cmd_id == UNBIND_RESP:
+            log_line("unbind_resp", status=decode_status_code(cmd_status), seq=seq)
         elif cmd_id == UNBIND:
             # peer requests unbind; acknowledge and close
             self.send_pdu(UNBIND_RESP, ESME_ROK, seq, b'')
